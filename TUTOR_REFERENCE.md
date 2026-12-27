@@ -21,6 +21,19 @@ The equivalent module invocation is `python -m japanese_tutor.cli tutor`.
 
 ## Forms and overrides
 
+The fourth field in a short row is hint text or a hint object, for example
+`[2,"<new prompt>",null,"<actual hint>"]` with an unchanged check. Full items
+take `"hint":{"text":"<actual hint>","targets":[2]}`. Register hints shown with
+the new prompts in the same present or submit. An invalid target cancels the
+entire transaction. Use a separate hint command only for later help.
+
+An integer in next refers to a previous item, never a lesson row or choice number.
+It creates a fresh activity, without previous hints. Use an explicit new check
+if the expected answer changes. After an interruption or a multi-target item,
+prefer explicit IDs and checks. Use retry for another attempt on the same task.
+To start over, present with replace matching the latest turn. This discards the
+pending set without scoring it only after the new set validates.
+
 Use a present object for `next` to override shared fields. For example,
 `"next":{"form":"recall","dim":"meaning_recall","role":"review","items":[["<id1>","<prompt1>","<check1>"],["<id2>","<prompt2>","<check2>"],["<id3>","<prompt3>","<check3>"]]}`.
 Changing a short-form role away from extension clears the notice. Switching lesson
@@ -43,7 +56,10 @@ and `src/japanese_tutor/schemas/tutor.py` for full options.
 
 ## Evidence, hints and recovery
 
-- A full answer is `{"text":"<actual>","feedback":"<feedback>","marks":["ok"]}`.
+- `["<actual>","ok"]` records “正确。” For customized feedback use
+  `["<actual>","<feedback>","ok"]`. The four-field error form uses the explanation
+  as feedback and evidence rationale. A full answer is
+  `{"text":"<actual>","feedback":"<feedback>","marks":["ok"]}`.
   One mark per original target in order. Null omits that observation. Use
   partial or unsuccessful with specific errors and explanations. For multiple
   targets include a distinct why or error explanation for each observed mark.
@@ -57,7 +73,8 @@ and `src/japanese_tutor/schemas/tutor.py` for full options.
 - After interruption and actual submission only, recover private checks with
   `jt tutor review '{"turn":"<token>","responses":["<answer>",null]}'`.
   Never expose them. For stops, all skips or instruction replacing assessment,
-  use `jt tutor close '{"turn":"<token>"}'`. Close stale work before replacing it.
+  use `jt tutor close '{"turn":"<token>"}'`. When replacing stale work, use
+  `present` with `replace` directly to avoid a separate close.
 - A submit commits evidence and the next set together. On interruption repeat
   the identical request. On failure report that saving is unconfirmed, check
   stale tokens with resume, and correct invalid input. Avoid routine assess

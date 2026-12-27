@@ -2,7 +2,8 @@
 
 import hashlib
 import json
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 from japanese_tutor.learner.repository import LearnerRepository, _json, _now
@@ -45,10 +46,24 @@ class TurnRepository(LearnerRepository):
         with self._connect() as connection:
             return self._active(self._slot(connection)), self._frontier(connection)
 
+    def changes(self) -> Iterator[None]:
+        """Watch commits on one read-only connection without holding a read lock."""
+        with self._connect() as connection:
+            connection.rollback()  # End the schema check's snapshot before waiting.
+            previous = None
+            while True:
+                version = connection.execute("PRAGMA data_version").fetchone()[0]
+                if version != previous:
+                    previous = version
+                    yield
+                time.sleep(0.25)
+
     def transition(
         self,
         request: Contract,
         prepare: Callable[[ActiveTurn | None, dict], Change],
+        *,
+        render: Callable[[ActiveTurn, bool], str] | None = None,
     ) -> dict:
         """Serialize concurrent callers. Replaying the latest command returns its receipt."""
         phase("transaction_open")
@@ -61,7 +76,10 @@ class TurnRepository(LearnerRepository):
                 if slot.get("active") and slot["active"]["frontier_id"] != frontier.get("id"):
                     raise ValueError("Frontier changed. Check the current turn before continuing.")
                 phase("replay")
-                return slot["receipt"]
+                receipt = slot["receipt"]
+                if render and (pending := self._active(slot)):
+                    return {**receipt, "display": render(pending, True)}
+                return receipt
             active = self._active(slot)
             phase("prepare")
             change = prepare(active, frontier)
@@ -82,9 +100,19 @@ class TurnRepository(LearnerRepository):
             connection.execute(
                 "INSERT OR REPLACE INTO metadata(key,value) VALUES (?,?)", (_SLOT, _json(slot))
             )
+            # Render the exact snapshot, never a later writer's turn. The context
+            # manager completes COMMIT before the caller can see this result.
+            if render and change.active:
+                return {**receipt, "display": render(change.active, False)}
             return receipt
 
-    def summary(self, *, include_history: bool = True, include_review: bool = True) -> dict:
+    def summary(
+        self,
+        *,
+        include_history: bool = True,
+        include_review: bool = True,
+        pending_view: Callable[[ActiveTurn, dict], dict] | None = None,
+    ) -> dict:
         """Read a consistent snapshot, retaining full frontier even on a small budget."""
         with self._connect() as connection:
             frontier = self._frontier(connection)
@@ -101,6 +129,8 @@ class TurnRepository(LearnerRepository):
                 "SELECT data_json FROM learner_profile WHERE id=1"
             ).fetchone()
             active = self._active(self._slot(connection))
+            if active and pending_view:
+                result["pending"] = pending_view(active, frontier)
             recent = connection.execute(
                 "SELECT task_type,observed_at FROM interactions "
                 "ORDER BY observed_at DESC,id DESC LIMIT 6"

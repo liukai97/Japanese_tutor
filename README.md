@@ -74,8 +74,10 @@ clone needs your local textbooks and a reviewed curriculum before teaching can b
 ## Study with Codex
 
 Follow the [teaching protocol](TUTOR.md) to start or resume a lesson.
-Use `jt tutor lesson 8` for one complete lesson with source references, compact
-vocabulary and the learner's recent results. Use `jt tutor start` for general review.
+Use `jt tutor open 8 --timing` to fetch the protocol, a complete lesson, source
+references, learner state and visible pending work in one call. Omit the number
+for review. Use `jt tutor open '{"lesson":8,"vocabulary":false}'` for core topics.
+The original `lesson`, `start` and `resume` commands remain available.
 Codex creates practice within the learner's configured scope. If no usable
 scope is configured, Codex asks which imported lesson to study.
 
@@ -101,10 +103,28 @@ studied, or focus on a new topic. It records those choices explicitly and uses t
 to guide practice. You can ask it to explain a mistake, give a hint, skip an
 activity, or summarize what your recent answers show.
 
+## Displaying questions without a second generation
+
+Chat normally requires an assistant response after a tool call. For a separate
+local display, run `jt tutor watch` in another terminal once and tell Codex you
+are using it. Continue answering in chat. The terminal immediately shows current
+work and displays new sets and hints after commit. Stop with Ctrl+C and tell
+Codex to resume in-chat presentation. The watcher checks SQLite's data version
+every 250 ms on a read-only connection. It never writes evidence, calls a model
+or starts a network service. A chat host may still generate a short confirmation.
+
+For an integrated client, pass `--display` to `present` or `submit`. On success,
+render the receipt's optional `display` as plain text, once per `turn`. Only
+that field is for direct learner display. A client can end the turn there,
+without sending the receipt back to a model for rewriting. A streaming
+`--feedback-first` event is provisional. Always wait for the receipt before
+displaying the new set. On an uncertain write, replay the identical request.
+The display option does not change request identity or create a question archive.
+
 ## Local performance analysis
 
 ```sh
-jt tutor lesson 8 --timing
+jt tutor open 8 --timing
 jt timing --summary
 jt timing --date 2026-12-27
 jt timing --trace path/to/rollout.jsonl

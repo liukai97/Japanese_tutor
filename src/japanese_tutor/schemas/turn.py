@@ -41,6 +41,11 @@ class Target(Contract):
     role: TargetRole = "primary"
 
 
+class Hint(Contract):
+    text: Text
+    targets: list[Index] | None = Field(default=None, max_length=50)
+
+
 class Item(Contract):
     task: str = Field(pattern=r"\S", max_length=8000)
     form: ActivityForm
@@ -51,19 +56,31 @@ class Item(Contract):
     mode: ResponseMode | None = None
     presentation: PresentationMode = "chat_text"
     transfer: Literal["same_context", "varied_context", "novel_context"] = "varied_context"
+    hint: Hint | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class ShortItem(Contract):
-    id: Identifier
+    # An integer explicitly references a single target in the preceding set.
+    id: Identifier | Annotated[int, Field(ge=1, le=3)]
     task: str = Field(pattern=r"\S", max_length=8000)
-    check: Text
+    check: Text | None = None
+    hint: Hint | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @model_validator(mode="before")
     @classmethod
     def unpack(cls, value):
-        if isinstance(value, list) and len(value) == 3:
-            return {"id": value[0], "task": value[1], "check": value[2]}
+        if isinstance(value, list) and 2 <= len(value) <= 4:
+            row = dict(zip(("id", "task", "check", "hint"), value, strict=False))
+            if isinstance(row.get("hint"), str):
+                row["hint"] = {"text": row["hint"]}
+            return row
         return value
+
+    @model_validator(mode="after")
+    def require_check(self) -> Self:
+        if self.check is None and not isinstance(self.id, int):
+            raise ValueError("A new concept requires an explicit check")
+        return self
 
 
 Items = Annotated[list[Item], Field(min_length=1, max_length=3)]
@@ -71,7 +88,7 @@ ShortItems = Annotated[list[ShortItem], Field(min_length=1, max_length=3)]
 
 
 class Defaults(Contract):
-    """Only session settings survive. No prompts or criteria are copied forward."""
+    """Shared session settings. Reusing an individual criterion needs an explicit reference."""
 
     lesson: Identifier | None = None
     form: ActivityForm = "sentence_building"
@@ -82,6 +99,7 @@ class Defaults(Contract):
 
 class Present(Contract):
     items: Items | ShortItems
+    replace: Identifier | None = Field(default=None, exclude_if=lambda v: v is None)
     lesson: LessonRef | None = Field(default=None, exclude_if=lambda v: v is None)
     form: ActivityForm | None = Field(default=None, exclude_if=lambda v: v is None)
     dim: Dimension | None = Field(default=None, exclude_if=lambda v: v is None)
@@ -109,7 +127,7 @@ class Present(Contract):
     @model_validator(mode="after")
     def shared_fields(self) -> Self:
         if isinstance(self.items[0], Item) and any((self.form, self.dim, self.role, self.notice)):
-            raise ValueError("Use shared fields only with single-target triples")
+            raise ValueError("Use shared fields only with single-target shorthand")
         return self
 
 
@@ -123,11 +141,6 @@ class Review(TurnRef):
     responses: list[Annotated[str, Field(pattern=r"\S", max_length=12000)] | None] = Field(
         min_length=1, max_length=3
     )
-
-
-class Hint(Contract):
-    text: Text
-    targets: list[Index] | None = Field(default=None, max_length=50)
 
 
 class AddHint(TurnRef, Hint):
@@ -153,7 +166,17 @@ class Answer(Contract):
     @model_validator(mode="before")
     @classmethod
     def unpack(cls, value):
-        if isinstance(value, list) and len(value) == 3:
+        if not isinstance(value, list):
+            return value
+        if len(value) == 2 and value[1] == "ok":
+            return {"text": value[0], "feedback": "正确。", "marks": ["ok"]}
+        if len(value) == 4 and value[1] in ("partial", "unsuccessful"):
+            text, result, code, reason = value
+            if not isinstance(code, str):
+                raise ValueError("Expected an error code")
+            mark = {"result": result, "errors": {code: reason}}
+            return {"text": text, "feedback": reason, "marks": [mark]}
+        if len(value) == 3:
             return {"text": value[0], "feedback": value[1], "marks": [value[2]]}
         return value
 
@@ -168,6 +191,13 @@ class Submit(TurnRef):
     def compact_next(cls, value):
         if isinstance(value, list) and value and isinstance(value[0], list):
             return {"items": value}
+        return value
+
+    @field_validator("next")
+    @classmethod
+    def no_replace(cls, value):
+        if isinstance(value, Present) and value.replace is not None:
+            raise ValueError("replace is only valid on present")
         return value
 
 

@@ -1,57 +1,56 @@
 # Japanese Tutor — routine turns
 
-Use only fixed `jt tutor` commands from the project root. No scripts, files or
-question bank. Codex chooses tasks and judges answers. Keep checks private.
-For local performance analysis append `--timing` to each tutor command. Keep
-stderr separate from the JSON receipt. Never issue extra calls to time a turn.
+Use fixed `jt tutor` commands with `--timing`. Keep checks and diagnostics private.
+Codex designs and grades. Preserve learner text exactly. No scripts, files or bank.
 
-## Start once
+## Open once
 
-- Requested lesson → `jt tutor lesson 8` (or full lesson ID). For core only use
-  `jt tutor lesson '{"lesson":8,"vocabulary":false}'`. Otherwise use `jt tutor start`.
-  If active, `jt tutor resume`. Keep the latest turn token.
-- Use lesson-local IDs, `core`, `state` and `vocabulary` rows
-  [id,surface,whole-word reading or null,meaning,pos,source,optional status].
-  Source indexes are zero-based in `sources`. Ground each check in the textbook.
-  Never test unresolved readings. Text alone cannot assess audio skills.
-- Stay within allowed lessons. Outside learned lessons and explicit focus,
-  require extension with a visible notice. Review only learned material.
+`jt tutor open 8 --timing` (or omit 8 for review) returns this protocol, scope,
+sources, state and active prompts/hints. Do not separately read files or resume.
+Continue active items exactly. Only for explicit restart or stale work, add
+`"replace":"<active.turn>"` to present. If scope is missing ask which lesson.
+Vocabulary rows are [id,surface,whole-word reading or null,meaning,pos,source,status?].
+Source indexes start at 0. Ground checks in retrieved content. Never test unresolved
+readings or infer audio skills from text. Stay in allowed lessons. Review learned
+lessons only. Outside learned lessons and explicit focus require a visible extension.
 
 ## Present
 
-Use **exactly three independent tasks** for every routine set, including
-shopping scenes and dialogue prompts. Follow explicit learner requests.
-Use one only for first instruction, targeted correction, retry or live role-play
-where the next prompt depends on the reply. Resume pending tasks as registered.
-Return to three immediately after the exception. Never inherit the batch size.
-Register before showing. Single-target rows are [id,exact prompt,private check].
+Register **exactly three independent tasks** including ordinary shopping/dialogue prompts.
+Use one for first instruction, targeted correction, retry or dependent role-play.
+Return to three immediately afterwards. Respect explicit learner requests.
 
 ```sh
-jt tutor present '{"lesson":8,"extension":true,"notice":"<visible notice>","sentence_building":[["<id1>","<prompt1>","<check1>"],["<id2>","<prompt2>","<check2>"],["<id3>","<prompt3>","<check3>"]]}' --timing
+jt tutor present '{"lesson":8,"extension":true,"notice":"<notice>","items":[["<id1>","<task1>","<check1>"],["<id2>","<task2>","<check2>"],["<id3>","<task3>","<check3>"]]}' --timing
 ```
 
-Defaults are sentence_building, controlled_production and primary. Omit extension
-and notice when in scope for primary. Show registered prompts and notices exactly,
-numbered in one interactive panel when suitable, otherwise request a numbered reply.
-Wait for submission. Never reveal answers or key forms before an attempt.
+Omit extension and notice for primary. Defaults: sentence_building and
+controlled_production. Write concise prompts and specific checks. Never reveal
+solutions, checks or key forms before an attempt.
 
-## Answer first
+## Answer
 
-1. Judge submitted items against their ordered checks. **Stream numbered feedback
-   immediately, including specific errors, before planning the next set or calling
-   tools.** Clarify ambiguity. Never disclose skipped answers or imply a save.
-2. Now design three independent follow-ups for routine practice. Submit once,
-   preserving learner text exactly.
+1. Judge submitted items in order. Stream brief numbered feedback and specific
+   errors immediately, before planning or writing. Clarify ambiguity. Skip with null.
+   Never disclose skipped answers or imply a save before the successful receipt.
+2. Submit once. Use [exact response,"ok"] for plain success, or
+   [response,"partial" or "unsuccessful",error code,brief explanation] for one error.
+   Relevant hints make success assisted. Supply the actual evaluator model.
 
 ```sh
-jt tutor submit '{"turn":"<latest>","model":"<actual evaluator>","answers":[["<response>","<feedback>","ok"],["<response>","<feedback>",{"result":"partial","errors":{"<code>":"<reason>"}}],null],"next":[["<id1>","<prompt1>","<check1>"],["<id2>","<prompt2>","<check2>"],["<id3>","<prompt3>","<check3>"]]}' --timing
+jt tutor submit '{"turn":"<latest>","model":"<model>","answers":[["<a>","ok"],["<b>","partial","<code>","<reason>"],["<c>","ok"]],"next":[[1,"<new task>"],[2,"<new task>","<new check>"],["<id>","<task>","<check>"]]}' --timing
 ```
 
-One answer per item, null skips. Relevant recorded hints make ok assisted.
-`next` inherits lesson, form, dimension, role and notice. Omit to end the set.
+In next, integer n selects the preceding set's single target at position n (1-based).
+Omit the check ONLY when known and still exactly applicable. Use a fresh ID string
+for a different concept. Keep three new prompts. Form, dimension, role and notice
+carry over. Append an optional fourth field for an actual new hint. Omit next to end.
 
-3. Only a successful receipt confirms `saved`. Then show the registered next set,
-   or summarize observed strengths and useful practice without mastery percentages.
+## After a successful receipt only
 
-See [special cases](TUTOR_REFERENCE.md) only for overrides, multi-target items,
-hints, retries, recovery, scope changes or more source detail.
+Use the latest turn. Only saved confirms persistence. Show registered tasks,
+notices and hints exactly once, numbered together in a suitable panel or chat.
+Avoid repeating feedback. If the learner explicitly uses `jt tutor watch` or
+a client already displays the committed set, give a short confirmation only.
+Wait for submission. For failures, retries, scope changes, complex marks or
+source detail see [special cases](TUTOR_REFERENCE.md).

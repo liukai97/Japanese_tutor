@@ -5,7 +5,7 @@ import json
 from datetime import datetime
 from uuid import uuid4
 
-from japanese_tutor.curriculum.repository import CurriculumRepository
+from japanese_tutor.curriculum.repository import CurriculumRepository, UnknownCurriculumObject
 from japanese_tutor.schemas.learner import (
     LEXICAL_DIMENSIONS,
     Evaluator,
@@ -127,7 +127,10 @@ def curriculum_hash(concepts: dict) -> str:
     return hashlib.sha256(json.dumps(concepts, sort_keys=True).encode()).hexdigest()
 
 
-def _expand(request: Present, previous: Defaults, frontier: dict) -> tuple[list[Item], Defaults]:
+def _expand(
+    request: Present, active: ActiveTurn | None, frontier: dict
+) -> tuple[list[Item], Defaults]:
+    previous = active.defaults if active else Defaults()
     lesson = previous.lesson
     if request.lesson is not None:
         lesson = resolve_lesson(request.lesson, frontier)
@@ -147,15 +150,30 @@ def _expand(request: Present, previous: Defaults, frontier: dict) -> tuple[list[
     if role == "extension" and notice is None:
         notice = previous.notice
     defaults = Defaults(lesson=lesson, form=form, dim=dim, role=role, notice=notice)
-    items = [
-        Item(
-            task=row.task,
-            form=form,
-            notice=notice,
-            targets=[Target(id=row.id, dim=dim, role=role, check=row.check)],
+    items = []
+    for row in request.items:
+        key, check = row.id, row.check
+        if isinstance(key, int):
+            if not active or lesson != active.defaults.lesson or key > len(active.attempts):
+                raise ValueError("Reference must select an item in the current lesson and turn")
+            old = active.activity_set.activities[key - 1]
+            if len(old.hidden_rubric) != 1:
+                raise ValueError("Use explicit IDs after a multi-target item")
+            criterion = old.hidden_rubric[0]
+            key = criterion.concept_id
+            if check is None:
+                if (old.form, criterion.dimension, old.response_mode) != (form, dim, "free_text"):
+                    raise ValueError("Supply a new check when changing form, mode or dimension")
+                check = criterion.criterion
+        items.append(
+            Item(
+                task=row.task,
+                form=form,
+                notice=notice,
+                targets=[Target(id=key, dim=dim, role=role, check=check)],
+                hint=row.hint,
+            )
         )
-        for row in request.items
-    ]
     return items, defaults
 
 
@@ -166,7 +184,7 @@ def present(
     previous: ActiveTurn | None = None,
 ) -> ActiveTurn:
     session = previous.activity_set.session_id if previous else token()
-    items, defaults = _expand(request, previous.defaults if previous else Defaults(), frontier)
+    items, defaults = _expand(request, previous, frontier)
     ids = [t.id for item in items for t in item.targets]
     cached = previous.aliases if previous and previous.defaults.lesson == defaults.lesson else None
     resolved, aliases = resolve_ids(ids, curriculum, frontier, defaults.lesson, cached)
@@ -188,18 +206,29 @@ def present(
             activities=activities,
             response_instruction="Reply in item order.",
         ),
-        attempts=[Attempt() for _ in activities],
+        attempts=[
+            add_hint(activity, Attempt(), item.hint) if item.hint else Attempt()
+            for activity, item in zip(activities, items, strict=True)
+        ],
         curriculum_hash=curriculum_hash(concepts),
     )
+
+
+class CurriculumChanged(ValueError):
+    """A pending activity has lost its source or no longer matches it."""
 
 
 def verify_sources(active: ActiveTurn, curriculum: CurriculumRepository) -> dict:
     ids = list(
         dict.fromkeys(t.concept_id for a in active.activity_set.activities for t in a.targets)
     )
-    concepts = {c["id"]: c for c in curriculum.get_concepts(ids)}
+    message = "Curriculum changed since presentation. Replace or close the stale set."
+    try:
+        concepts = {c["id"]: c for c in curriculum.get_concepts(ids)}
+    except UnknownCurriculumObject as error:
+        raise CurriculumChanged(message) from error
     if active.curriculum_hash != curriculum_hash(concepts):
-        raise ValueError("Curriculum changed since presentation. Close and re-plan this set.")
+        raise CurriculumChanged(message)
     return concepts
 
 

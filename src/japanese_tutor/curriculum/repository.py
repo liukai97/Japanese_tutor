@@ -48,6 +48,10 @@ def _short(text: str, query: str = "", size: int = 180) -> str:
     return ("…" if start else "") + text[start:end] + ("…" if end < len(text) else "")
 
 
+class UnknownCurriculumObject(ValueError):
+    """A previously referenced object may no longer exist after a rebuild."""
+
+
 class CurriculumRepository:
     def __init__(self, database: Path):
         self.database = Path(database).resolve()
@@ -76,7 +80,7 @@ class CurriculumRepository:
         if row is None:
             row = connection.execute("SELECT * FROM objects WHERE id=?", (identifier,)).fetchone()
         if row is None:
-            raise ValueError(f"Unknown curriculum object: {identifier}")
+            raise UnknownCurriculumObject(f"Unknown curriculum object: {identifier}")
         value = dict(row)
         value["supports"] = json.loads(value.pop("supports_json"))
         kind = value["kind"]
