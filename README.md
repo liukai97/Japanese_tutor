@@ -73,15 +73,21 @@ clone needs your local textbooks and a reviewed curriculum before teaching can b
 
 ## Study with Codex
 
-Use the [`japanese-tutor` skill](.agents/skills/japanese-tutor/SKILL.md) to start or
-resume a lesson. It reads learner context, retrieves the relevant textbook
-material, and creates practice within the learner's configured scope. If no usable
-scope is configured, it asks which imported lesson to study.
+Follow the [teaching protocol](TUTOR.md) to start or resume a lesson.
+The `jt tutor start` command reads learner context and retrieves the relevant textbook
+material. Codex creates practice within the learner's configured scope. If no usable
+scope is configured, Codex asks which imported lesson to study.
 
 Activities are usually presented in sets of three, with single activities used
 when immediate feedback or adaptation is more useful. Answers and hidden rubrics
 stay private until the learner's first attempt. Hints, retries, explanations, and
 skips are handled according to what the learner actually submits.
+
+Codex gives feedback as soon as it has assessed your answers. The `jt tutor submit`
+command can save a whole set and register the next Codex-authored set in one call.
+Only one pending set is kept across restarts. The service clears its private
+criteria when the activity ends. Routine teaching needs no temporary scripts or
+submission files. The older evidence import command remains available for maintenance.
 
 Validated services save assessed attempts and update derived state. A skipped
 activity creates no ability evidence, and a text answer cannot establish listening,

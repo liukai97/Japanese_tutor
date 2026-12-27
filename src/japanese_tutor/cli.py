@@ -22,8 +22,6 @@ from japanese_tutor.curriculum.extract import (
 )
 from japanese_tutor.curriculum.repository import CurriculumRepository
 from japanese_tutor.ids import document_id
-from japanese_tutor.importer.manifest import identify_lesson, scan_materials
-from japanese_tutor.importer.pipeline import import_pdf, write_import
 from japanese_tutor.learner.repository import LearnerRepository, initialize_learner_database
 from japanese_tutor.schemas.curriculum import SemanticCurriculum
 from japanese_tutor.schemas.learner import (
@@ -41,7 +39,7 @@ DEFAULT_DATA_DIR = PROJECT_ROOT / "data" / "generated"
 DEFAULT_SQL_DIR = PROJECT_ROOT / "sql"
 
 app = typer.Typer(
-    help="Maintain Japanese Tutor curriculum and learner data.",
+    help="Run tutor services and maintain curriculum and learner data.",
     no_args_is_help=True,
 )
 
@@ -152,16 +150,85 @@ def init_learner_command(
     typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
 
 
+def _inline(data: str) -> str:
+    """Read an inline argument or a UTF-8 pipe. Never interpret it as a file name."""
+    if data == "-":
+        stream = getattr(sys.stdin, "buffer", None)
+        return stream.read().decode("utf-8-sig") if stream else sys.stdin.read()
+    return data
+
+
+@app.command("tutor")
+def tutor_command(
+    operation: Annotated[
+        str,
+        typer.Argument(help="start, lookup, present, resume, hint, review, assess, submit, close"),
+    ],
+    data: Annotated[str, typer.Argument(help="Inline JSON or - for UTF-8 stdin.")] = "{}",
+    feedback_first: Annotated[
+        bool, typer.Option("--feedback-first", help="Stream feedback before the submit receipt.")
+    ] = False,
+    learner_db: Annotated[Path, typer.Option(dir_okay=False)] = DEFAULT_DATA_DIR / "learner.db",
+    curriculum_db: Annotated[Path, typer.Option(dir_okay=False)] = DEFAULT_DATA_DIR
+    / "curriculum.db",
+) -> None:
+    """Use compact teaching commands. See TUTOR.md for examples and the feedback sequence."""
+    from japanese_tutor.schemas.turn import AddHint, Present, Query, Review, Submit, TurnRef
+    from japanese_tutor.tutor.service import TutorService
+
+    def emit(event: dict) -> None:
+        typer.echo(json.dumps(event, ensure_ascii=False, separators=(",", ":")))
+        sys.stdout.flush()
+
+    try:
+        if feedback_first and operation != "submit":
+            raise ValueError("--feedback-first applies only to submit")
+        service = TutorService(learner_db, curriculum_db)
+        operations = {
+            "start": (Query, service.start),
+            "lookup": (Query, service.lookup),
+            "present": (Present, service.present),
+            "hint": (AddHint, service.hint),
+            "review": (Review, service.review),
+            "assess": (Submit, service.assess),
+            "submit": (Submit, service.submit),
+            "close": (TurnRef, service.close),
+        }
+        if operation == "resume" and data == "{}":
+            result = service.resume()
+        elif operation in operations:
+            schema, handler = operations[operation]
+            request = schema.model_validate_json(_inline(data))
+            result = (
+                service.submit(request, on_feedback=emit) if feedback_first else handler(request)
+            )
+        else:
+            raise ValueError("Invalid tutor command or unexpected payload. See jt tutor --help.")
+    except ValidationError as error:
+        # Input echoes can expose private criteria, answers and learner text.
+        for issue in error.errors(include_url=False, include_input=False)[:5]:
+            field = ".".join(map(str, issue["loc"]))
+            typer.echo(f"{field or 'payload'}: {issue['msg']}", err=True)
+        raise typer.Exit(code=1) from error
+    except (ValueError, OSError) as error:
+        typer.echo(f"Tutor command failed: {error}", err=True)
+        raise typer.Exit(code=1) from error
+    emit(result)
+
+
 @app.command("record-evidence")
 def record_evidence_command(
-    inputs: Annotated[Path, typer.Argument(exists=True, dir_okay=False)],
+    inputs: Annotated[Path | None, typer.Argument(exists=True, dir_okay=False)] = None,
+    data: Annotated[str | None, typer.Option(help="Inline JSON or - for stdin.")] = None,
     learner_db: Annotated[Path, typer.Option(dir_okay=False)] = DEFAULT_DATA_DIR / "learner.db",
     curriculum_db: Annotated[Path, typer.Option(dir_okay=False)] = DEFAULT_DATA_DIR
     / "curriculum.db",
 ) -> None:
     """Append one batch or an atomic set of up to three; return state changes."""
     try:
-        content = inputs.read_text(encoding="utf-8")
+        if (inputs is None) == (data is None):
+            raise ValueError("Supply exactly one input file or --data")
+        content = inputs.read_text(encoding="utf-8") if inputs else _inline(data)
         raw = json.loads(content)
         repository = LearnerRepository(learner_db, curriculum_db)
         if isinstance(raw, dict) and "batches" in raw:
@@ -213,6 +280,7 @@ def learner_command(
         ),
     ],
     inputs: Annotated[Path | None, typer.Option(exists=True, dir_okay=False)] = None,
+    data: Annotated[str | None, typer.Option(help="Inline JSON or - for stdin.")] = None,
     learner_db: Annotated[Path, typer.Option(dir_okay=False)] = DEFAULT_DATA_DIR / "learner.db",
     curriculum_db: Annotated[Path, typer.Option(dir_okay=False)] = DEFAULT_DATA_DIR
     / "curriculum.db",
@@ -229,9 +297,9 @@ def learner_command(
         elif operation == "frontier":
             result = repository.get_frontier()
         elif operation in {"set-profile", "record-frontier"}:
-            if inputs is None:
-                raise ValueError("This operation requires --inputs JSON")
-            content = inputs.read_text(encoding="utf-8")
+            if (inputs is None) == (data is None):
+                raise ValueError("Supply exactly one of --inputs or --data")
+            content = inputs.read_text(encoding="utf-8") if inputs else _inline(data)
             result = (
                 repository.set_profile(LearnerProfile.model_validate_json(content))
                 if operation == "set-profile"
@@ -310,6 +378,8 @@ def manifest_command(
     series: Annotated[str, typer.Option(help="Stable textbook series key.")] = "liangshuang",
 ) -> None:
     """Inventory local PDFs, including edition hashes, page sizes and font statistics."""
+    from japanese_tutor.importer.manifest import scan_materials
+
     try:
         manifests = scan_materials(materials, series)
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -333,6 +403,9 @@ def import_command(
     debug_layout: Annotated[bool, typer.Option(help="Write disposable geometry caches.")] = False,
 ) -> None:
     """Convert a text-layer PDF to Japanese-aware JSON, a quality report and preview."""
+    from japanese_tutor.importer.manifest import identify_lesson
+    from japanese_tutor.importer.pipeline import import_pdf, write_import
+
     try:
         number = identify_lesson(pdf, lesson_number)
         destination = output_dir or DEFAULT_DATA_DIR / document_id(series, number)

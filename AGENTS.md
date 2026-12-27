@@ -11,4 +11,10 @@
 - For font mapping or similar layout anomalies, Codex must review the corresponding PDF page evidence first; request human review only if uncertainty remains. Preserve source-bound corrections and their review evidence.
 - Codex drives curriculum extraction and verification through validated Python services; Python must not invoke models or launch agents.
 - Curriculum maintenance skill entrypoints: `.agents/skills/japanese-curriculum-extract/SKILL.md` and `.agents/skills/japanese-curriculum-verify/SKILL.md`; use an independent context for source verification.
-- Learner teaching and assessment entrypoint: `.agents/skills/japanese-tutor/SKILL.md`.
+- Use [TUTOR.md](TUTOR.md) for all learner teaching and assessment, including explicit
+  requests for the Japanese tutor skill. Its compact protocol supersedes the older
+  file-based steps in `.agents/skills/japanese-tutor/SKILL.md`.
+- In routine teaching use only the fixed `jt tutor` commands and validated textbook
+  or learner services. Never generate per-turn Python, helper scripts, or submission
+  files. Give feedback on submitted answers before the write when streaming is
+  available. Confirm persistence only after the commit receipt.
