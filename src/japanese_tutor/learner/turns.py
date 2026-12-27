@@ -9,6 +9,7 @@ from japanese_tutor.learner.repository import LearnerRepository, _json, _now
 from japanese_tutor.schemas.learner import EvidenceBatchSet
 from japanese_tutor.schemas.source import Contract
 from japanese_tutor.schemas.turn import ActiveTurn
+from japanese_tutor.timing import phase
 
 _SLOT = "tutor_turn_v1"
 
@@ -50,6 +51,7 @@ class TurnRepository(LearnerRepository):
         prepare: Callable[[ActiveTurn | None, dict], Change],
     ) -> dict:
         """Serialize concurrent callers. Replaying the latest command returns its receipt."""
+        phase("transaction_open")
         data = _json([type(request).__name__, request.model_dump(mode="json")])
         digest = hashlib.sha256(data.encode()).hexdigest()
         with self._connect(write=True) as connection:
@@ -58,8 +60,12 @@ class TurnRepository(LearnerRepository):
             if slot.get("digest") == digest:
                 if slot.get("active") and slot["active"]["frontier_id"] != frontier.get("id"):
                     raise ValueError("Frontier changed. Check the current turn before continuing.")
+                phase("replay")
                 return slot["receipt"]
-            change = prepare(self._active(slot), frontier)
+            active = self._active(slot)
+            phase("prepare")
+            change = prepare(active, frontier)
+            phase("commit")
             receipt = {"saved": 0}
             if change.batches:
                 result = self._record_evidence_set(connection, change.batches)
@@ -78,7 +84,7 @@ class TurnRepository(LearnerRepository):
             )
             return receipt
 
-    def summary(self, *, include_history: bool = True) -> dict:
+    def summary(self, *, include_history: bool = True, include_review: bool = True) -> dict:
         """Read a consistent snapshot, retaining full frontier even on a small budget."""
         with self._connect() as connection:
             frontier = self._frontier(connection)
@@ -99,8 +105,10 @@ class TurnRepository(LearnerRepository):
                 "SELECT task_type,observed_at FROM interactions "
                 "ORDER BY observed_at DESC,id DESC LIMIT 6"
             ).fetchall()
-            by_pair = {(s["concept_id"], s["dimension"]): s for s in states}
-            candidates = self._candidates(states, frontier, _now())
+            by_pair = (
+                {(s["concept_id"], s["dimension"]): s for s in states} if include_review else {}
+            )
+            candidates = self._candidates(states, frontier, _now()) if include_review else []
             review = [
                 {
                     **brief_state(by_pair[c["concept_id"], c["dimension"]]),

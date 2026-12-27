@@ -13,7 +13,17 @@ from japanese_tutor.schemas.learner import (
     LearningEvidence,
 )
 from japanese_tutor.schemas.source import SourceRef
-from japanese_tutor.schemas.turn import ActiveTurn, Answer, Attempt, Hint, Item, Mark, Target
+from japanese_tutor.schemas.turn import (
+    ActiveTurn,
+    Answer,
+    Attempt,
+    Defaults,
+    Hint,
+    Item,
+    Mark,
+    Present,
+    Target,
+)
 from japanese_tutor.schemas.tutor import (
     ActivitySet,
     ActivityTarget,
@@ -23,6 +33,7 @@ from japanese_tutor.schemas.tutor import (
     RubricCriterion,
 )
 from japanese_tutor.tutor.contracts import build_evidence_batch, interaction_prompt
+from japanese_tutor.tutor.references import resolve_ids, resolve_lesson
 
 
 def token() -> str:
@@ -65,6 +76,8 @@ def _activity(item: Item, session: str, concepts: dict, frontier: dict) -> Gener
     mode = item.mode or ("choice" if item.choices else "free_text")
     for i, target in enumerate(item.targets, 1):
         concept = concepts[target.id]
+        if target.id != concept["id"]:
+            target = target.model_copy(update={"id": concept["id"]})
         _check_target(target, concept, frontier)
         if mode == "choice" and target.dim not in {
             "recognition",
@@ -114,15 +127,60 @@ def curriculum_hash(concepts: dict) -> str:
     return hashlib.sha256(json.dumps(concepts, sort_keys=True).encode()).hexdigest()
 
 
+def _expand(request: Present, previous: Defaults, frontier: dict) -> tuple[list[Item], Defaults]:
+    lesson = previous.lesson
+    if request.lesson is not None:
+        lesson = resolve_lesson(request.lesson, frontier)
+        if lesson != previous.lesson:
+            previous = Defaults(lesson=lesson)
+    if isinstance(request.items[0], Item):
+        return request.items, previous
+
+    form = request.form or previous.form
+    role = request.role or previous.role
+    dim = request.dim or previous.dim
+    if form != previous.form and request.dim is None:
+        if form not in {"recognition", "recall", "sentence_building"}:
+            raise ValueError("Specify dim when changing to this form")
+        dim = "controlled_production" if form == "sentence_building" else form
+    notice = request.notice
+    if role == "extension" and notice is None:
+        notice = previous.notice
+    defaults = Defaults(lesson=lesson, form=form, dim=dim, role=role, notice=notice)
+    items = [
+        Item(
+            task=row.task,
+            form=form,
+            notice=notice,
+            targets=[Target(id=row.id, dim=dim, role=role, check=row.check)],
+        )
+        for row in request.items
+    ]
+    return items, defaults
+
+
 def present(
-    items: list[Item], curriculum: CurriculumRepository, frontier: dict, session: str | None = None
+    request: Present,
+    curriculum: CurriculumRepository,
+    frontier: dict,
+    previous: ActiveTurn | None = None,
 ) -> ActiveTurn:
-    session = session or token()
-    ids = list(dict.fromkeys(t.id for item in items for t in item.targets))
-    concepts = {c["id"]: c for c in curriculum.get_concepts(ids)}
-    activities = [_activity(item, session, concepts, frontier) for item in items]
+    session = previous.activity_set.session_id if previous else token()
+    items, defaults = _expand(request, previous.defaults if previous else Defaults(), frontier)
+    ids = [t.id for item in items for t in item.targets]
+    cached = previous.aliases if previous and previous.defaults.lesson == defaults.lesson else None
+    resolved, aliases = resolve_ids(ids, curriculum, frontier, defaults.lesson, cached)
+    concepts = {c["id"]: c for c in curriculum.get_concepts(list(dict.fromkeys(resolved.values())))}
+    if defaults.lesson is None:
+        lessons = {c["lesson_id"] for c in concepts.values()}
+        if len(lessons) == 1:
+            defaults = defaults.model_copy(update={"lesson": lessons.pop()})
+    by_ref = {key: concepts[value] for key, value in resolved.items()}
+    activities = [_activity(item, session, by_ref, frontier) for item in items]
     return ActiveTurn(
         turn=token(),
+        defaults=defaults,
+        aliases=aliases,
         frontier_id=frontier["id"],
         activity_set=ActivitySet(
             id=token(),

@@ -10,7 +10,8 @@ from typer.testing import CliRunner
 
 from japanese_tutor.cli import app
 from japanese_tutor.schemas.learner import FrontierUpdate
-from japanese_tutor.schemas.turn import AddHint, Present, Query, Review, Submit, TurnRef
+from japanese_tutor.schemas.turn import AddHint, Lesson, Present, Query, Review, Submit, TurnRef
+from japanese_tutor.tutor.references import resolve_lesson, short_ids
 from japanese_tutor.tutor.service import TutorService
 
 
@@ -322,3 +323,184 @@ def test_complete_registration_can_be_retried_but_never_replaces_new_scope(tutor
     with pytest.raises(ValueError, match="Frontier changed"):
         service.present(request)
     assert service.close(TurnRef(turn=registered["turn"])) == {"saved": 0}
+
+
+def test_lesson_cli_short_ids_sources_and_state(tutor):
+    service, word, topic, _, _ = tutor
+    runner = CliRunner()
+    db = [
+        "--learner-db",
+        str(service.learner.database),
+        "--curriculum-db",
+        str(service.curriculum.database),
+    ]
+
+    def run(op, data):
+        result = runner.invoke(app, ["tutor", op, data, *db])
+        assert result.exit_code == 0, result.output
+        assert "private-key" not in result.output
+        return json.loads(result.stdout)
+
+    context = run("lesson", "5")
+    assert context == run("lesson", "sample:L05")
+    assert context["frontier"] == service.learner.get_frontier()
+    (core,) = context["core"]
+    (vocab,) = context["vocabulary"]
+    assert len(core["id"]) == len(vocab[0]) == 8
+    assert core["id"] != vocab[0]
+    original = service.lookup(Query(concepts=[word, topic]))["concepts"]
+    assert context["sources"][vocab[5]] == original[0]["source"]
+    assert vocab[1:5] == [original[0][k] for k in ("surface", "reading", "meaning", "pos")]
+    assert context["sources"][core["source"]] == original[1]["source"]
+    assert core["quote"] == original[1]["quote"]
+    assert service.lookup(Query(lesson=5, concepts=[vocab[0], core["id"]]))["concepts"] == original
+    assert "vocabulary" not in run("lesson", '{"lesson":5,"vocabulary":false}')
+    with pytest.raises(ValueError, match="outside"):
+        service.lesson(Lesson(lesson=6))
+    payload = {"lesson": 5, "sentence_building": [[core["id"], "Prompt", "private-key"]]}
+    turn = run("present", json.dumps(payload))["turn"]
+    assert run("lesson", "5")["active"]["turn"] == turn
+    answer_text = "  はい。\n "
+    raw = json.dumps(
+        {"turn": turn, "model": "test-model", "answers": [[answer_text, "Correct.", "ok"]]}
+    )
+    receipt = run("submit", raw)
+    assert receipt == service.submit(submit(turn, answer(answer_text)))
+    assert service.learner.get_recent_history()[0]["response"] == answer_text
+    after = run("lesson", "5")
+    assert after["active"] is None
+    assert after["state"][core["id"]][0]["recent"] == ["independent"]
+    assert receipt["delta"][0]["id"] == topic
+
+
+def test_compact_session_inherits_overrides_and_retries(tutor, monkeypatch):
+    service, word, topic, *_ = tutor
+    context = service.lesson(Lesson(lesson=5))
+    short = context["core"][0]["id"]
+    row = [short, "Prompt", "private-key"]
+    first = Present(lesson=5, extension=True, notice="Extension", sentence_building=[row] * 3)
+    turn = service.present(first)["turn"]
+    turn = service.hint(AddHint(turn=turn, item=1, text="Tip"))["turn"]
+    mark = {"result": "partial", "errors": {"form": "Missing."}, "confidence": "insufficient"}
+    request = submit(turn, ["1", "Correct.", "ok"], ["2", "Fix.", mark], None, next=[row])
+    assert service.assess(request)["observations"] == 2
+    assert service.learner.get_recent_history() == []
+    receipt = service.submit(request)
+    assert receipt["saved"] == 2 and receipt["items"] == 1
+    evidence = service.learner.get_learning_evidence()
+    assert {e["result"] for e in evidence} == {"assisted", "partial"}
+    assert all(e["concept_id"] == topic for e in evidence)
+    partial = next(e for e in evidence if e["result"] == "partial")
+    assert partial["error_codes"] == ["form"] and partial["confidence"] == "insufficient"
+    restarted = TutorService(service.learner.database, service.curriculum.database)
+    monkeypatch.setattr(
+        restarted.curriculum, "lesson_concept_ids", lambda _: pytest.fail("Rebuilt alias map")
+    )
+    resumed = restarted.resume()
+    assert resumed["items"][0]["prompt"].startswith("Extension notice:\nExtension")
+    assert resumed["defaults"] == {
+        "lesson": "sample:L05",
+        "role": "extension",
+        "notice": "Extension",
+        "form": "sentence_building",
+        "dim": "controlled_production",
+    }
+    retry = restarted.submit(submit(resumed["turn"], answer(retry=True)))
+    assert restarted.resume()["defaults"] == resumed["defaults"]
+    next_word = [context["vocabulary"][0][0], "Word", "Meaning"]
+    override = {"role": "review", "dim": "meaning_recall", "recall": [next_word]}
+    new = restarted.submit(submit(retry["turn"], answer(), next=override))
+    assert restarted.resume()["defaults"] == {
+        "lesson": "sample:L05",
+        "role": "review",
+        "form": "recall",
+        "dim": "meaning_recall",
+    }
+    last = restarted.submit(submit(new["turn"], answer(), next=[next_word]))
+    restarted.submit(submit(last["turn"], ["2", "OK", "ok"]))
+    history = service.learner.get_recent_history()
+    assert len({i["session_id"] for i in history}) == 1
+    assert history[0]["task_type"] == "recall"
+    assert "Extension" not in history[0]["prompt"]
+    assert service.learner.get_learning_evidence(word)[0]["dimension"] == "meaning_recall"
+
+
+def test_short_reference_ambiguity_and_validation(tutor, monkeypatch):
+    service, _, topic, *_ = tutor
+    with pytest.raises(ValueError, match="Ambiguous"):
+        resolve_lesson(5, {"allowed_lesson_ids": ["one:L05", "two:L05"]})
+    colliding = [topic + "-1234abcd", topic + "-other-1234abcd"]
+    assert short_ids(colliding) == {key: key for key in colliding}
+    monkeypatch.setattr(service.curriculum, "lesson_concept_ids", lambda lessons: colliding)
+    with pytest.raises(ValueError, match="ambiguous"):
+        service.present(Present(items=[["1234abcd", "Q", "C"]]))
+    with pytest.raises(ValueError, match="outside"):
+        service.present(Present(lesson=6, items=[[topic, "Q", "C"]]))
+    with pytest.raises(ValueError, match="notice"):
+        service.present(Present(extension=True, items=[[topic, "Q", "C"]]))
+    for data in [
+        {"items": [[topic, "Q"]]},
+        {"items": [[topic, "Q", "C"]] * 4},
+        {"extension": "yes", "items": [[topic, "Q", "C"]]},
+        {"recall": [[topic, "Q", "C"]], "items": [task(topic)]},
+        {"role": "primary", "extension": True, "items": [[topic, "Q", "C"]]},
+        {"role": "review", "items": [task(topic)]},
+    ]:
+        with pytest.raises(ValueError):
+            Present.model_validate(data)
+    assert service.resume() == {"turn": None}
+
+
+def test_feedback_precedes_next_validation_and_failed_next_is_atomic(tutor):
+    service, _, topic, outside, _ = tutor
+    turn = service.present(Present(items=[task(topic)]))["turn"]
+    events = []
+    with pytest.raises(ValueError, match="outside"):
+        service.submit(
+            submit(turn, answer(), next=[[outside, "Q", "C"]]), on_feedback=events.append
+        )
+    assert events == [{"feedback": ["Correct."]}]
+    assert service.learner.get_recent_history() == []
+    assert service.resume()["turn"] == turn
+    with pytest.raises(ValueError):
+        service.submit(submit(turn, ["1", "Correct.", "assisted"]), on_feedback=events.append)
+    assert len(events) == 1
+
+
+def test_lesson_switch_replaces_aliases_and_resets_defaults(tutor):
+    service, _, _, outside, second = tutor
+    lessons = ["sample:L05", second]
+    service.learner.record_frontier(
+        FrontierUpdate(
+            id="both", learned_lesson_ids=lessons, allowed_lesson_ids=lessons, reason="Both"
+        )
+    )
+    first = service.lesson(Lesson(lesson=5))["core"][0]["id"]
+    new = service.lesson(Lesson(lesson=6))["vocabulary"][0][0]
+    turn = service.present(Present(lesson=5, role="review", recall=[[first, "Q", "C"]]))["turn"]
+    request = submit(turn, answer(), next={"lesson": 6, "items": [[new, "Q2", "C2"]]})
+    next_turn = service.submit(request)["turn"]
+    assert service.resume()["defaults"] == {
+        "lesson": second,
+        "role": "primary",
+        "form": "sentence_building",
+        "dim": "controlled_production",
+    }
+    receipt = service.submit(submit(next_turn, answer()))
+    assert receipt["delta"][0]["id"] == outside
+
+
+def test_lesson_reads_all_pages_and_does_not_expose_draft(tutor, monkeypatch):
+    service, _, topic, *_ = tutor
+    service.present(Present(items=[task(topic)]))
+    template = service.curriculum.get_concepts([topic])[0]
+    rows = [{**template, "id": f"{topic}-{n:08x}"} for n in range(101)]
+    monkeypatch.setattr(
+        service.curriculum,
+        "get_lesson_concepts",
+        lambda lessons, limit, offset: rows[offset : offset + limit],
+    )
+    result = service.lesson(Lesson(lesson=5))
+    assert [entry["id"] for entry in result["core"]] == [f"{n:08x}" for n in range(101)]
+    assert len(result["sources"]) == 1
+    assert result["active"]["items"] == 1 and "private-key" not in str(result)

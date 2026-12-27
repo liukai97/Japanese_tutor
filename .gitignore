@@ -29,10 +29,11 @@ env/
 venv/
 
 # Project-generated data
-data/generated/
+data/
 *.db
 *.db-journal
 *.db-shm
 *.db-wal
 .import-cache/
 .render-cache/
+OpenJLPT/
