@@ -81,10 +81,15 @@ def _concepts(curriculum: CurriculumRepository, frontier: dict, query: Query) ->
 
 
 def lesson_context(
-    learner: TurnRepository, curriculum: CurriculumRepository, query: Lesson
+    learner: TurnRepository,
+    curriculum: CurriculumRepository,
+    query: Lesson,
+    *,
+    snapshot: dict | None = None,
 ) -> dict:
     """Return one lesson, including every page, without unrelated review candidates."""
-    snapshot = learner.summary(include_review=False)
+    if snapshot is None:
+        snapshot = learner.summary(include_review=False)
     frontier = snapshot["frontier"]
     lesson = resolve_lesson(query.lesson, frontier)
     rows = []
@@ -130,9 +135,15 @@ def lesson_context(
 
 
 def compact_context(
-    learner: TurnRepository, curriculum: CurriculumRepository, query: Query, *, start: bool
+    learner: TurnRepository,
+    curriculum: CurriculumRepository,
+    query: Query,
+    *,
+    start: bool,
+    snapshot: dict | None = None,
 ) -> dict:
-    snapshot = learner.summary(include_history=start)
+    if snapshot is None:
+        snapshot = learner.summary(include_history=start)
     frontier = snapshot["frontier"]
     rows, more = _concepts(curriculum, frontier, query)
     result = {"concepts": [], "offset_next": None}

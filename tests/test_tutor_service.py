@@ -504,3 +504,191 @@ def test_lesson_reads_all_pages_and_does_not_expose_draft(tutor, monkeypatch):
     assert [entry["id"] for entry in result["core"]] == [f"{n:08x}" for n in range(101)]
     assert len(result["sources"]) == 1
     assert result["active"]["items"] == 1 and "private-key" not in str(result)
+
+
+def test_open_one_snapshot_and_atomic_restart(tutor, monkeypatch):
+    service, _, topic, outside, _ = tutor
+    runner = CliRunner()
+    db = [
+        "--learner-db",
+        str(service.learner.database),
+        "--curriculum-db",
+        str(service.curriculum.database),
+    ]
+
+    def opened(*args):
+        result = runner.invoke(app, ["tutor", "open", *args, "--timing", *db])
+        assert result.exit_code == 0, result.output
+        assert "private-key" not in result.output
+        data = json.loads(result.stdout)
+        assert "jt tutor submit" in data.pop("protocol")
+        return data
+
+    assert opened() == service.start(Query())
+    assert opened("5") == service.lesson(Lesson(lesson=5))
+    assert "vocabulary" not in opened('{"lesson":5,"vocabulary":false}')
+    turn = service.present(Present(items=[task(topic, hint={"text": "Visible hint"})]))["turn"]
+    visible = service.resume()
+    with monkeypatch.context() as m:
+        m.setattr(service.learner, "current", lambda: pytest.fail("Second read"))
+        assert service.open(Lesson(lesson=5))["active"] == visible
+    assert opened()["active"] == visible
+    assert visible["items"][0]["hints"] == ["Visible hint"]
+    with pytest.raises(ValueError, match="matching"):
+        service.present(Present(replace="expired", items=[task(topic)]))
+    with pytest.raises(ValueError, match="outside"):
+        service.present(Present(replace=turn, items=[task(outside)]))
+    assert service.resume() == visible
+    service.learner.record_frontier(
+        FrontierUpdate(
+            id="later",
+            learned_lesson_ids=["sample:L05"],
+            allowed_lesson_ids=["sample:L05"],
+            reason="Change scope",
+        )
+    )
+    assert opened("5")["active"] == {"turn": turn, "stale": True}
+    replacement = Present(replace=turn, items=[task(topic)])
+    result = service.present(replacement)
+    assert result["turn"] != turn and service.present(replacement) == result
+    assert service.learner.get_recent_history() == []
+
+
+def test_compact_three_to_three_and_committed_display(tutor):
+    service, _, topic, *_ = tutor
+    key = service.lesson(Lesson(lesson=5))["core"][0]["id"]
+    turn = service.present(
+        Present(
+            lesson=5,
+            items=[
+                [key, "Old A", "check-A"],
+                [key, "Old B", "check-B"],
+                [key, "Old C", "check-C", "old tip"],
+            ],
+        )
+    )["turn"]
+    data = {
+        "turn": turn,
+        "model": "test-model",
+        "answers": [["  exact\n ", "ok"], ["x", "partial", "form", "Missing form."], ["yes", "ok"]],
+        "next": [[2, "New A"], [1, "New B", "private-key", "new tip"], [key, "New C", "check-D"]],
+    }
+    result = CliRunner().invoke(
+        app,
+        [
+            "tutor",
+            "submit",
+            json.dumps(data),
+            "--feedback-first",
+            "--display",
+            "--learner-db",
+            str(service.learner.database),
+            "--curriculum-db",
+            str(service.curriculum.database),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    feedback, receipt = map(json.loads, result.stdout.splitlines())
+    assert feedback == {"feedback": ["正确。", "Missing form.", "正确。"]}
+    assert receipt["saved"] == receipt["items"] == 3
+    view = receipt.pop("display")
+    assert all(view.count(s) == 1 for s in ["New A", "New B", "New C", "new tip"])
+    assert all(s not in view for s in ["old tip", topic, "check-", "private-key"])
+    request = Submit.model_validate(data)
+    assert service.submit(request) == receipt
+    assert service.submit(request, display=True)["display"] == view
+    assert len(service.learner.get_recent_history()) == 3
+    assert any(h["response"] == "  exact\n " for h in service.learner.get_recent_history())
+    evidence = {e["result"]: e for e in service.learner.get_learning_evidence()}
+    assert set(evidence) == {"assisted", "independent", "partial"}
+    assert evidence["partial"]["error_codes"] == ["form"]
+    assert evidence["partial"]["rationale"] == "Missing form."
+    new = receipt["turn"]
+    assert [i["hints"] for i in service.resume()["items"]] == [[], ["new tip"], []]
+    criteria = service.review(Review(turn=new, responses=["a", "b", "c"]))["criteria"]
+    assert [c[0]["check"] for c in criteria] == ["check-B", "private-key", "check-D"]
+    last = service.submit(submit(new, None, ["b", "ok"], None), display=True)
+    assert "display" not in last and last["delta"][0]["recent"][-1] == "assisted"
+
+
+def test_invalid_references_and_targeted_inline_help(tutor):
+    service, word, topic, *_ = tutor
+    with pytest.raises(ValueError, match="Reference"):
+        service.present(Present(items=[[1, "Q"]]))
+    turn = service.present(Present(items=[[topic, "Old", "Check"]]))["turn"]
+    with pytest.raises(ValueError, match="replace"):
+        submit(turn, answer(), next={"replace": turn, "items": [task(topic)]})
+    for invalid in [
+        [[2, "Q"]],
+        {"form": "recall", "items": [[1, "Q"]]},
+        [[1, "Q", None, {"text": "hint", "targets": [2]}]],
+    ]:
+        with pytest.raises(ValueError):
+            service.submit(submit(turn, answer(), next=invalid), display=True)
+    assert service.resume()["turn"] == turn and service.learner.get_recent_history() == []
+    item = task(topic, hint={"text": "Word tip", "targets": [2]})
+    item["targets"].append({"id": word, "dim": "meaning_recognition", "check": "Meaning"})
+    new = service.submit(submit(turn, answer(), next=[item]))["turn"]
+    marks = [{"result": "ok", "why": "Form."}, {"result": "ok", "why": "Meaning."}]
+    with pytest.raises(ValueError, match="multi-target"):
+        service.submit(submit(new, answer(marks=marks), next=[[1, "Q"]]))
+    service.submit(submit(new, answer(marks=marks)))
+    assert service.learner.get_learning_evidence(word)[0]["result"] == "assisted"
+    assert all(e["result"] == "independent" for e in service.learner.get_learning_evidence(topic))
+
+
+def test_watch_committed_versions_only(tutor, monkeypatch):
+    service, _, topic, *_ = tutor
+    polls = iter(range(5))
+
+    def bounded_sleep(_):
+        assert next(polls, None) is not None, "Watcher missed a commit"
+
+    monkeypatch.setattr("japanese_tutor.learner.turns.time.sleep", bounded_sleep)
+    stream = service.watch()
+    try:
+        waiting = next(stream)
+        first = service.present(Present(items=[task(topic)]), display=True)
+        assert next(stream) == first["display"]
+        req = submit(first["turn"], answer(), next=[[topic, "Next", "private-key", "tip"]])
+        with monkeypatch.context() as m:
+
+            def fail(*args):
+                raise ValueError("simulated failure")
+
+            m.setattr(service.learner, "_record_evidence_set", fail)
+            with pytest.raises(ValueError, match="simulated"):
+                service.submit(req, display=True)
+        assert service.resume()["turn"] == first["turn"]
+        receipt = service.submit(req, display=True)
+        assert next(stream) == receipt["display"]
+        assert "private-key" not in receipt["display"] and "tip" in receipt["display"]
+        service.close(TurnRef(turn=receipt["turn"]))
+        assert next(stream) == waiting
+    finally:
+        stream.close()
+
+
+def test_changed_sources_hide_pending_and_block_display_replay(tutor, monkeypatch):
+    from japanese_tutor.curriculum.repository import UnknownCurriculumObject
+
+    service, _, topic, *_ = tutor
+    request = Present(items=[task(topic)])
+    receipt = service.present(request)
+    stale = {"turn": receipt["turn"], "stale": True}
+    changed = service.curriculum.get_concepts([topic])
+    changed[0]["summary"] = "Source changed."
+    monkeypatch.setattr(service.curriculum, "get_concepts", lambda ids: changed)
+    assert service.open(Lesson(lesson=5))["active"] == stale
+    assert service.present(request) == receipt
+    with pytest.raises(ValueError, match="Curriculum changed"):
+        service.present(request, display=True)
+
+    def removed(ids):
+        raise UnknownCurriculumObject("Removed during rebuild")
+
+    monkeypatch.setattr(service.curriculum, "get_concepts", removed)
+    assert service.resume() == stale
+    with pytest.raises(ValueError, match="Curriculum changed"):
+        service.submit(submit(receipt["turn"], answer()))
+    assert not service.learner.get_recent_history()

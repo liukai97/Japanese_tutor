@@ -8,6 +8,8 @@ from datetime import datetime
 from time import perf_counter_ns
 
 OPERATIONS = (
+    "open",
+    "watch",
     "lesson",
     "start",
     "lookup",

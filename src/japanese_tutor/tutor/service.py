@@ -1,6 +1,6 @@
 """Fixed teaching operations. Only the caller supplies tasks, judgments and follow-ups."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -20,6 +20,7 @@ from japanese_tutor.schemas.turn import (
 )
 from japanese_tutor.timing import feedback_flushed, phase
 from japanese_tutor.tutor.activities import (
+    CurriculumChanged,
     add_hint,
     assess_item,
     curriculum_hash,
@@ -28,7 +29,14 @@ from japanese_tutor.tutor.activities import (
     verify_sources,
 )
 from japanese_tutor.tutor.context import compact_context, lesson_context
-from japanese_tutor.tutor.contracts import interaction_prompt
+from japanese_tutor.tutor.contracts import display_text, interaction_prompt
+
+
+def _visible_items(active: ActiveTurn) -> list[dict]:
+    return [
+        {"prompt": interaction_prompt(a), "hints": [h.text for h in attempt.hints]}
+        for a, attempt in zip(active.activity_set.activities, active.attempts, strict=True)
+    ]
 
 
 def _match(active: ActiveTurn | None, ref: TurnRef, frontier: dict) -> ActiveTurn:
@@ -53,30 +61,63 @@ class TutorService:
     def lookup(self, query: Query) -> dict:
         return compact_context(self.learner, self.curriculum, query, start=False)
 
-    def resume(self) -> dict:
-        active, frontier = self.learner.current()
-        if active is None:
-            return {"turn": None}
+    def open(self, query: Lesson | Query) -> dict:
+        """One teaching read. Pending prompts and context share one learner snapshot."""
+        protocol = (Path(__file__).resolve().parents[3] / "TUTOR.md").read_text(encoding="utf-8")
+        snapshot = self.learner.summary(
+            include_review=isinstance(query, Query), pending_view=self._visible
+        )
+        if isinstance(query, Lesson):
+            context = lesson_context(self.learner, self.curriculum, query, snapshot=snapshot)
+        else:
+            context = compact_context(
+                self.learner, self.curriculum, query, start=True, snapshot=snapshot
+            )
+        return {"protocol": protocol, **context, "active": snapshot.get("pending")}
+
+    def _visible(self, active: ActiveTurn, frontier: dict) -> dict:
         if active.frontier_id != frontier.get("id"):
             return {"turn": active.turn, "stale": True}
-        verify_sources(active, self.curriculum)
+        try:
+            verify_sources(active, self.curriculum)
+        except CurriculumChanged:
+            return {"turn": active.turn, "stale": True}
         return {
             "turn": active.turn,
             "defaults": active.defaults.model_dump(exclude_none=True),
-            "items": [
-                {"prompt": interaction_prompt(a), "hints": [h.text for h in attempt.hints]}
-                for a, attempt in zip(active.activity_set.activities, active.attempts, strict=True)
-            ],
+            "items": _visible_items(active),
         }
 
-    def present(self, request: Present) -> dict:
+    def _display(self, active: ActiveTurn, replay: bool) -> str:
+        if replay:
+            verify_sources(active, self.curriculum)
+        return display_text(_visible_items(active))
+
+    def resume(self) -> dict:
+        active, frontier = self.learner.current()
+        return self._visible(active, frontier) if active else {"turn": None}
+
+    def watch(self) -> Iterator[str]:
+        """Yield only committed prompts and hints for a standalone learner display."""
+        previous = None
+        for _ in self.learner.changes():
+            view = self.resume()
+            key = (view["turn"], view.get("stale"))
+            if key != previous:
+                previous = key
+                yield display_text(view["items"]) if "items" in view else "等待新题…"
+
+    def present(self, request: Present, *, display: bool = False) -> dict:
         def prepare(active, frontier):
-            if active:
+            if request.replace is not None:
+                if not active or request.replace != active.turn:
+                    raise ValueError("No matching active turn to replace")
+            elif active:
                 raise ValueError("An active turn exists. Resume, submit or close it first.")
             phase("prepare_next")
             return Change(present(request, self.curriculum, frontier))
 
-        return self.learner.transition(request, prepare)
+        return self.learner.transition(request, prepare, render=self._display if display else None)
 
     def review(self, request: Review) -> dict:
         """Recover internal checks after an actual answer, never for a skipped item."""
@@ -198,8 +239,14 @@ class TutorService:
             else 0,
         }
 
-    def submit(self, request: Submit, *, on_feedback: Callable[[dict], None] | None = None) -> dict:
+    def submit(
+        self,
+        request: Submit,
+        *,
+        on_feedback: Callable[[dict], None] | None = None,
+        display: bool = False,
+    ) -> dict:
         def prepare(active, frontier):
             return self._evaluate(active, frontier, request, on_feedback)
 
-        return self.learner.transition(request, prepare)
+        return self.learner.transition(request, prepare, render=self._display if display else None)

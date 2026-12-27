@@ -76,6 +76,17 @@ def interaction_prompt(activity: GeneratedActivity) -> str:
     return "\n\n".join(sections)
 
 
+def display_text(items: list[dict]) -> str:
+    """Render only the learner-visible projection. Treat all text as plain text."""
+    blocks = []
+    for index, item in enumerate(items, 1):
+        prompt = item["prompt"].removeprefix("Task:\n")
+        lines = [f"{index}. {prompt}"]
+        lines.extend(f"提示　{hint}" for hint in item["hints"])
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
+
+
 def build_evidence_batch(
     activity: GeneratedActivity,
     assessment: AssessmentResult,

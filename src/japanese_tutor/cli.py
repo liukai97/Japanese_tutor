@@ -163,7 +163,8 @@ def tutor_command(
     operation: Annotated[
         str,
         typer.Argument(
-            help="lesson, start, lookup, present, resume, hint, review, assess, submit, close"
+            help="open, lesson, start, lookup, present, resume, hint, review, assess, submit, "
+            "close, watch"
         ),
     ],
     data: Annotated[
@@ -175,6 +176,10 @@ def tutor_command(
     timing: Annotated[
         bool, typer.Option("--timing", envvar="JT_TIMING", help="Emit phase timings on stderr.")
     ] = False,
+    display: Annotated[
+        bool,
+        typer.Option("--display", help="Include committed prompts in present/submit receipts."),
+    ] = False,
     learner_db: Annotated[Path, typer.Option(dir_okay=False)] = DEFAULT_DATA_DIR / "learner.db",
     curriculum_db: Annotated[Path, typer.Option(dir_okay=False)] = DEFAULT_DATA_DIR
     / "curriculum.db",
@@ -183,11 +188,16 @@ def tutor_command(
     from japanese_tutor.timing import measure
 
     with measure(operation, timing):
-        _run_tutor(operation, data, feedback_first, learner_db, curriculum_db)
+        _run_tutor(operation, data, feedback_first, learner_db, curriculum_db, display)
 
 
 def _run_tutor(
-    operation: str, data: str, feedback_first: bool, learner_db: Path, curriculum_db: Path
+    operation: str,
+    data: str,
+    feedback_first: bool,
+    learner_db: Path,
+    curriculum_db: Path,
+    display: bool,
 ) -> None:
     from japanese_tutor.schemas.turn import AddHint, Lesson, Present, Query, Review, Submit, TurnRef
     from japanese_tutor.timing import phase
@@ -200,6 +210,8 @@ def _run_tutor(
     try:
         if feedback_first and operation != "submit":
             raise ValueError("--feedback-first applies only to submit")
+        if display and operation not in {"present", "submit"}:
+            raise ValueError("--display applies only to present and submit")
         service = TutorService(learner_db, curriculum_db)
         operations = {
             "start": (Query, service.start),
@@ -212,21 +224,41 @@ def _run_tutor(
             "close": (TurnRef, service.close),
         }
         phase("parse")
+        if operation == "watch" and data == "{}":
+            try:
+                for text in service.watch():
+                    # Strip terminal control characters from untrusted prompt text.
+                    safe = "".join(c for c in text if c.isprintable() or c in "\n\t　")
+                    typer.echo(f"\n{safe}")
+            except KeyboardInterrupt:
+                pass
+            return
         if operation == "resume" and data == "{}":
             phase("query")
             result = service.resume()
-        elif operation == "lesson":
+        elif operation in {"lesson", "open"}:
             raw = _inline(data).strip()
-            query = Lesson.model_validate_json(raw) if raw.startswith("{") else Lesson(lesson=raw)
+            if raw.startswith("{"):
+                if operation == "open" and "lesson" not in json.loads(raw):
+                    query = Query.model_validate_json(raw)
+                else:
+                    query = Lesson.model_validate_json(raw)
+            else:
+                query = Lesson(lesson=raw)
             phase("query")
-            result = service.lesson(query)
+            result = service.open(query) if operation == "open" else service.lesson(query)
         elif operation in operations:
             schema, handler = operations[operation]
             request = schema.model_validate_json(_inline(data))
             phase("query" if operation in {"start", "lookup", "review", "assess"} else "dispatch")
-            result = (
-                service.submit(request, on_feedback=emit) if feedback_first else handler(request)
-            )
+            if operation == "submit":
+                result = service.submit(
+                    request, on_feedback=emit if feedback_first else None, display=display
+                )
+            elif operation == "present":
+                result = service.present(request, display=display)
+            else:
+                result = handler(request)
         else:
             raise ValueError("Invalid tutor command or unexpected payload. See jt tutor --help.")
     except ValidationError as error:
