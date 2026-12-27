@@ -1,0 +1,181 @@
+"""Fixed teaching operations. Only the caller supplies tasks, judgments and follow-ups."""
+
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
+
+from japanese_tutor.learner.turns import Change, TurnRepository
+from japanese_tutor.schemas.learner import Evaluator, EvidenceBatchSet
+from japanese_tutor.schemas.turn import (
+    ActiveTurn,
+    AddHint,
+    Attempt,
+    Hint,
+    Present,
+    Query,
+    Review,
+    Submit,
+    TurnRef,
+)
+from japanese_tutor.tutor.activities import (
+    add_hint,
+    assess_item,
+    curriculum_hash,
+    present,
+    token,
+    verify_sources,
+)
+from japanese_tutor.tutor.context import compact_context
+from japanese_tutor.tutor.contracts import interaction_prompt
+
+
+def _match(active: ActiveTurn | None, ref: TurnRef, frontier: dict) -> ActiveTurn:
+    if active is None or active.turn != ref.turn:
+        raise ValueError("No matching active turn. Resume before making changes.")
+    if active.frontier_id != frontier.get("id"):
+        raise ValueError("Frontier changed. Close the stale turn before presenting another.")
+    return active
+
+
+class TutorService:
+    def __init__(self, learner_db: Path, curriculum_db: Path):
+        self.learner = TurnRepository(learner_db, curriculum_db)
+        self.curriculum = self.learner.curriculum
+
+    def start(self, query: Query) -> dict:
+        return compact_context(self.learner, self.curriculum, query, start=True)
+
+    def lookup(self, query: Query) -> dict:
+        return compact_context(self.learner, self.curriculum, query, start=False)
+
+    def resume(self) -> dict:
+        active, frontier = self.learner.current()
+        if active is None:
+            return {"turn": None}
+        if active.frontier_id != frontier.get("id"):
+            return {"turn": active.turn, "stale": True}
+        verify_sources(active, self.curriculum)
+        return {
+            "turn": active.turn,
+            "items": [
+                {"prompt": interaction_prompt(a), "hints": [h.text for h in attempt.hints]}
+                for a, attempt in zip(active.activity_set.activities, active.attempts, strict=True)
+            ],
+        }
+
+    def present(self, request: Present) -> dict:
+        def prepare(active, frontier):
+            if active:
+                raise ValueError("An active turn exists. Resume, submit or close it first.")
+            return Change(present(request.items, self.curriculum, frontier))
+
+        return self.learner.transition(request, prepare)
+
+    def review(self, request: Review) -> dict:
+        """Recover internal checks after an actual answer, never for a skipped item."""
+        active, frontier = self.learner.current()
+        turn = _match(active, request, frontier)
+        verify_sources(turn, self.curriculum)
+        if len(request.responses) != len(turn.attempts) or not any(request.responses):
+            raise ValueError("Provide submitted answers in order and null for skipped items")
+        return {
+            "criteria": [
+                [
+                    {"id": c.concept_id, "dim": c.dimension, "check": c.criterion}
+                    for c in activity.hidden_rubric
+                ]
+                if response
+                else None
+                for activity, response in zip(
+                    turn.activity_set.activities, request.responses, strict=True
+                )
+            ]
+        }
+
+    def close(self, request: TurnRef) -> dict:
+        def prepare(active, frontier):
+            if not active or request.turn != active.turn:
+                raise ValueError("No matching active turn")
+            return Change(None)
+
+        return self.learner.transition(request, prepare)
+
+    def hint(self, request: AddHint) -> dict:
+        def prepare(active, frontier):
+            turn = _match(active, request, frontier)
+            verify_sources(turn, self.curriculum)
+            if request.item > len(turn.attempts):
+                raise ValueError("Invalid item number")
+            i = request.item - 1
+            attempts = list(turn.attempts)
+            attempts[i] = add_hint(
+                turn.activity_set.activities[i],
+                attempts[i],
+                Hint(text=request.text, targets=request.targets),
+            )
+            return Change(turn.model_copy(update={"turn": token(), "attempts": attempts}))
+
+        return self.learner.transition(request, prepare)
+
+    def _evaluate(self, active: ActiveTurn | None, frontier: dict, request: Submit) -> Change:
+        turn = _match(active, request, frontier)
+        source = verify_sources(turn, self.curriculum)
+        group = turn.activity_set
+        if len(request.answers) != len(group.activities):
+            raise ValueError("Supply one answer per item in order. Use null to skip an item.")
+        evaluator = Evaluator(kind="llm", model=request.model, rubric_version="stage6-v1")
+        now = datetime.now(UTC)
+        batches = []
+        retries = []
+        attempts = []
+        for activity, attempt, answer in zip(
+            group.activities, turn.attempts, request.answers, strict=True
+        ):
+            if answer is None:
+                continue
+            batch = assess_item(activity, attempt, answer, evaluator, now)
+            batches.append(batch)
+            if answer.retry:
+                following = Attempt(previous=batch.interaction.id, hints=attempt.hints)
+                if isinstance(answer.retry, Hint):
+                    following = add_hint(activity, following, answer.retry)
+                retries.append(activity)
+                attempts.append(following)
+        if retries and request.next:
+            raise ValueError("Use retries or a new set, not both")
+        pending = None
+        if retries:
+            pending = ActiveTurn(
+                turn=token(),
+                frontier_id=turn.frontier_id,
+                activity_set=group.model_copy(update={"id": token(), "activities": retries}),
+                attempts=attempts,
+                curriculum_hash=curriculum_hash(
+                    {t.concept_id: source[t.concept_id] for a in retries for t in a.targets}
+                ),
+            )
+        elif request.next:
+            pending = present(request.next, self.curriculum, frontier, group.session_id)
+        return Change(pending, EvidenceBatchSet(batches=batches) if batches else None)
+
+    def assess(self, request: Submit) -> dict:
+        """Optional read-only validation. Normal submissions assess and commit in one call."""
+        active, frontier = self.learner.current()
+        change = self._evaluate(active, frontier, request)
+        return {
+            "saved": 0,
+            "feedback": [a.feedback if a else None for a in request.answers],
+            "observations": sum(len(b.evidence) for b in change.batches.batches)
+            if change.batches
+            else 0,
+        }
+
+    def submit(self, request: Submit, *, on_feedback: Callable[[dict], None] | None = None) -> dict:
+        def prepare(active, frontier):
+            change = self._evaluate(active, frontier, request)
+            if on_feedback and change.batches:
+                # Feedback may be streamed now. Only the return value confirms the commit.
+                on_feedback({"feedback": [a.feedback if a else None for a in request.answers]})
+            return change
+
+        return self.learner.transition(request, prepare)

@@ -342,6 +342,11 @@ class LearnerRepository:
     def record_evidence_set(self, batch_set: EvidenceBatchSet) -> dict:
         """Commit one to three activity batches atomically and rebuild state once."""
 
+        with self._connect(write=True) as connection:
+            return self._record_evidence_set(connection, batch_set)
+
+    def _record_evidence_set(self, connection, batch_set: EvidenceBatchSet) -> dict:
+        """Share a single learner transaction with the transient teaching turn."""
         batch_set = EvidenceBatchSet.model_validate_json(batch_set.model_dump_json())
         payload_hashes = {
             batch.idempotency_key: hashlib.sha256(
@@ -349,93 +354,92 @@ class LearnerRepository:
             ).hexdigest()
             for batch in batch_set.batches
         }
-        with self._connect(write=True) as connection:
-            stored: dict[str, dict] = {}
-            pending: list[EvidenceBatch] = []
-            for batch in batch_set.batches:
-                receipt = connection.execute(
-                    "SELECT payload_sha256,response_json FROM evidence_batches WHERE id=?",
-                    (batch.idempotency_key,),
-                ).fetchone()
-                if receipt:
-                    if receipt[0] != payload_hashes[batch.idempotency_key]:
-                        raise ValueError(
-                            "Evidence idempotency conflict: same key, different payload"
-                        )
-                    stored[batch.idempotency_key] = json.loads(receipt[1])
-                else:
-                    pending.append(batch)
+        stored: dict[str, dict] = {}
+        pending: list[EvidenceBatch] = []
+        for batch in batch_set.batches:
+            receipt = connection.execute(
+                "SELECT payload_sha256,response_json FROM evidence_batches WHERE id=?",
+                (batch.idempotency_key,),
+            ).fetchone()
+            if receipt:
+                if receipt[0] != payload_hashes[batch.idempotency_key]:
+                    raise ValueError(
+                        "Evidence idempotency conflict: same key, different payload"
+                    )
+                stored[batch.idempotency_key] = json.loads(receipt[1])
+            else:
+                pending.append(batch)
 
-            if stored and pending:
-                raise ValueError("Evidence batch set cannot mix recorded and new batches")
+        if stored and pending:
+            raise ValueError("Evidence batch set cannot mix recorded and new batches")
 
-            if not pending:
-                states = self._states(connection)
-                receipts = []
-                for batch in batch_set.batches:
-                    receipt = stored[batch.idempotency_key]
-                    if "state_delta" not in receipt:  # Backward compatibility for old receipts.
-                        receipt = {
-                            **receipt,
-                            "state_delta": self._state_delta(states, [batch]),
-                        }
-                    receipts.append(receipt)
-                return {
-                    "batch_receipts": receipts,
-                    "projection_version": PROJECTION_VERSION,
-                    "state_delta": self._merge_state_deltas(receipts),
-                }
-
-            new_ids = list(
-                dict.fromkeys(
-                    item.concept_id
-                    for batch in pending
-                    for item in batch.evidence
-                    if item.supersedes is None
-                )
-            )
-            concepts = (
-                {item["id"]: item for item in self._curriculum().get_concepts(new_ids)}
-                if new_ids
-                else {}
-            )
-            allowed = self._frontier(connection)["allowed_lesson_ids"]
-            base_receipts = [
-                self._append_batch(
-                    connection,
-                    batch,
-                    allowed_lesson_ids=allowed,
-                    concepts=concepts,
-                )
-                for batch in pending
-            ]
-            states = (
-                self._rebuild(connection)
-                if any(batch.evidence for batch in pending)
-                else self._states(connection)
-            )
+        if not pending:
+            states = self._states(connection)
             receipts = []
-            recorded_at = _now().isoformat()
-            for batch, base_receipt in zip(pending, base_receipts, strict=True):
-                receipt = {
-                    **base_receipt,
-                    "state_delta": self._state_delta(states, [batch]),
-                }
-                connection.execute(
-                    "INSERT INTO evidence_batches VALUES (?,?,?,?)",
-                    (
-                        batch.idempotency_key,
-                        payload_hashes[batch.idempotency_key],
-                        recorded_at,
-                        _json(receipt),
-                    ),
-                )
+            for batch in batch_set.batches:
+                receipt = stored[batch.idempotency_key]
+                if "state_delta" not in receipt:  # Backward compatibility for old receipts.
+                    receipt = {
+                        **receipt,
+                        "state_delta": self._state_delta(states, [batch]),
+                    }
                 receipts.append(receipt)
             return {
                 "batch_receipts": receipts,
                 "projection_version": PROJECTION_VERSION,
-                "state_delta": self._state_delta(states, pending),
+                "state_delta": self._merge_state_deltas(receipts),
             }
+
+        new_ids = list(
+            dict.fromkeys(
+                item.concept_id
+                for batch in pending
+                for item in batch.evidence
+                if item.supersedes is None
+            )
+        )
+        concepts = (
+            {item["id"]: item for item in self._curriculum().get_concepts(new_ids)}
+            if new_ids
+            else {}
+        )
+        allowed = self._frontier(connection)["allowed_lesson_ids"]
+        base_receipts = [
+            self._append_batch(
+                connection,
+                batch,
+                allowed_lesson_ids=allowed,
+                concepts=concepts,
+            )
+            for batch in pending
+        ]
+        states = (
+            self._rebuild(connection)
+            if any(batch.evidence for batch in pending)
+            else self._states(connection)
+        )
+        receipts = []
+        recorded_at = _now().isoformat()
+        for batch, base_receipt in zip(pending, base_receipts, strict=True):
+            receipt = {
+                **base_receipt,
+                "state_delta": self._state_delta(states, [batch]),
+            }
+            connection.execute(
+                "INSERT INTO evidence_batches VALUES (?,?,?,?)",
+                (
+                    batch.idempotency_key,
+                    payload_hashes[batch.idempotency_key],
+                    recorded_at,
+                    _json(receipt),
+                ),
+            )
+            receipts.append(receipt)
+        return {
+            "batch_receipts": receipts,
+            "projection_version": PROJECTION_VERSION,
+            "state_delta": self._state_delta(states, pending),
+        }
 
     def record_evidence(self, batch: EvidenceBatch) -> dict:
         """Commit one activity batch while preserving the original single-write API."""
