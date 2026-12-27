@@ -74,20 +74,23 @@ clone needs your local textbooks and a reviewed curriculum before teaching can b
 ## Study with Codex
 
 Follow the [teaching protocol](TUTOR.md) to start or resume a lesson.
-The `jt tutor start` command reads learner context and retrieves the relevant textbook
-material. Codex creates practice within the learner's configured scope. If no usable
+Use `jt tutor lesson 8` for one complete lesson with source references, compact
+vocabulary and the learner's recent results. Use `jt tutor start` for general review.
+Codex creates practice within the learner's configured scope. If no usable
 scope is configured, Codex asks which imported lesson to study.
 
-Activities are usually presented in sets of three, with single activities used
-when immediate feedback or adaptation is more useful. Answers and hidden rubrics
+Routine sets contain three independent tasks, including dialogue prompts.
+First instruction, targeted correction, retries and interactive role-play can
+use a single task. Ordinary practice then returns to three. Answers and hidden rubrics
 stay private until the learner's first attempt. Hints, retries, explanations, and
 skips are handled according to what the learner actually submits.
 
 Codex gives feedback as soon as it has assessed your answers. The `jt tutor submit`
 command can save a whole set and register the next Codex-authored set in one call.
-Only one pending set is kept across restarts. The service clears its private
-criteria when the activity ends. Routine teaching needs no temporary scripts or
-submission files. The older evidence import command remains available for maintenance.
+Only one pending set is kept across restarts. Its short IDs and shared settings
+carry over to follow-ups. The service clears the draft when the session ends.
+Routine teaching needs no temporary scripts or submission files. The older
+evidence import command remains available for maintenance.
 
 Validated services save assessed attempts and update derived state. A skipped
 activity creates no ability evidence, and a text answer cannot establish listening,
@@ -97,6 +100,65 @@ Tell Codex when you want to change your preferences, mark lessons as already
 studied, or focus on a new topic. It records those choices explicitly and uses them
 to guide practice. You can ask it to explain a mistake, give a hint, skip an
 activity, or summarize what your recent answers show.
+
+## Local performance analysis
+
+```sh
+jt tutor lesson 8 --timing
+jt timing --summary
+jt timing --date 2026-12-27
+jt timing --trace path/to/rollout.jsonl
+```
+
+### Measuring tutor commands
+
+The teaching protocol opts into `--timing`. Standalone CLI calls are untimed by
+default. Set `JT_TIMING=1` to enable it for a shell. Each timed command emits one
+`jt_timing` JSON line on stderr after its normal stdout response. No extra tool
+call, learner record or timing file is required. The local timestamp has a UTC
+offset. Phase durations use a monotonic clock and are in milliseconds.
+
+| Metric | Interval |
+| --- | --- |
+| `total_ms` | Tutor handler entry through flushing the response, excluding process startup, Typer dispatch and the timing line itself |
+| `setup_ms`, `parse_ms` | Service setup and request parsing, including stdin if used |
+| `query_ms` | Context retrieval or current-turn source verification |
+| `transaction_open_ms` | Request digest, write lock acquisition and current draft load |
+| `assessment_ms` | Converting the supplied judgments into validated evidence |
+| `feedback_ms`, `feedback_at_ms` | With `submit --feedback-first`, the callback duration and elapsed time to its flush. The latter is a milestone, not an additional phase |
+| `prepare_next_ms` | Compiling and validating the supplied tasks or preparing retries |
+| `commit_ms` | Evidence writes, projection, draft replacement and transaction exit including SQLite commit |
+| `output_ms` | Encoding and flushing the final response |
+
+Unexecuted phases are omitted. Only the receipt confirms a save. Failed commands
+and replays have separate diagnostics. Do not mix stderr into a JSON reader.
+
+### Analyzing host time
+
+`jt timing` reads completed turns in this project's Codex session files under
+`$CODEX_HOME/sessions/YYYY/MM/DD` (default `~/.codex/sessions`). Choose the local
+session start date, today by default. A resumed conversation may be in an earlier
+folder. Use `--trace` to select one session. The report goes to stdout and contains
+timings, counts and model identifiers. It omits prompts, answers, checks and tool
+arguments. The original host logs can contain private text. Keep them local.
+
+- `total_ms` and `first_token_ms` come from host task completion. Other offsets
+  use the logged turn start. `user_to_commentary_ms` measures from the user event
+  to the first commentary start. On a routine answer this approximates time to
+  feedback. Commentary on an opening turn can be a progress update. These events
+  cannot establish when a client rendered the text.
+- `model_calls` gives the estimated interval from turn start or previous tool
+  return to the next tool request or final message completion. It includes host
+  scheduling, transport and model generation. The estimate requires serial
+  paired tools and matching response usage records. Missing or ambiguous data
+  yields null. Token counts are per response.
+- `tool_ms` covers tool requests through their returns. Nested `commands` include
+  shell execution, with `cli` phases when the host captured the timing line.
+  Avoid adding these nested times to tool time. Older sessions lack CLI phases.
+- `--summary` groups medians by operation sequence, model, number of saved
+  responses and registered next items. Failed commands and detected replays are
+  excluded. Compare groups with matching counts, e.g. three saved and three next.
+  A skipped response reduces the saved count. Missing measurements are omitted.
 
 ## How the pieces fit together
 

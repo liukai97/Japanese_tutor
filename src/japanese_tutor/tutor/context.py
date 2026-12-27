@@ -4,7 +4,8 @@ import json
 
 from japanese_tutor.curriculum.repository import CurriculumRepository
 from japanese_tutor.learner.turns import TurnRepository
-from japanese_tutor.schemas.turn import Query
+from japanese_tutor.schemas.turn import Lesson, Query
+from japanese_tutor.tutor.references import resolve_ids, resolve_lesson, short_ids
 
 
 def _size(data: dict) -> int:
@@ -49,6 +50,8 @@ def _entry(concept: dict) -> dict:
 
 
 def _concepts(curriculum: CurriculumRepository, frontier: dict, query: Query) -> tuple[list, bool]:
+    if query.lesson is not None and not query.concepts:
+        raise ValueError("Use lesson with concepts, or lessons for a list of lessons")
     if query.lessons:
         if query.concepts:
             raise ValueError("Query by lessons or by concept IDs")
@@ -66,12 +69,64 @@ def _concepts(curriculum: CurriculumRepository, frontier: dict, query: Query) ->
         if query.category:
             raise ValueError("Category filtering requires lessons")
         ids = list(dict.fromkeys(query.concepts or frontier["focus_concept_ids"]))
+        lesson = resolve_lesson(query.lesson, frontier) if query.lesson is not None else None
+        resolved, _ = resolve_ids(ids, curriculum, frontier, lesson)
+        ids = list(dict.fromkeys(resolved.values()))
         page = ids[query.offset : query.offset + query.limit]
         rows = curriculum.get_concepts(page) if page else []
         if any(c["lesson_id"] not in frontier["allowed_lesson_ids"] for c in rows):
             raise ValueError("Concept outside frontier")
         more = query.offset + query.limit < len(ids)
     return rows[: query.limit], more
+
+
+def lesson_context(
+    learner: TurnRepository, curriculum: CurriculumRepository, query: Lesson
+) -> dict:
+    """Return one lesson, including every page, without unrelated review candidates."""
+    snapshot = learner.summary(include_review=False)
+    frontier = snapshot["frontier"]
+    lesson = resolve_lesson(query.lesson, frontier)
+    rows = []
+    while True:
+        page = curriculum.get_lesson_concepts([lesson], limit=100, offset=len(rows))
+        rows.extend(page)
+        if len(page) < 100:
+            break
+    aliases = short_ids([row["id"] for row in rows])
+    sources = {}
+    core, vocabulary = [], []
+    state = {}
+    for row in rows:
+        if row["category"] == "lexical" and not query.vocabulary:
+            continue
+        key = aliases[row["id"]]
+        if row["id"] in snapshot["by_concept"]:
+            state[key] = snapshot["by_concept"][row["id"]]
+        entry = _entry(row)
+        source = tuple(entry["source"])
+        ref = sources.setdefault(source, len(sources))
+        if row["category"] == "lexical":
+            word = [key, entry["surface"], entry["reading"], entry["meaning"], entry["pos"], ref]
+            if "status" in entry:
+                word.append(entry["status"])
+            vocabulary.append(word)
+        else:
+            core.append({**entry, "id": key, "source": ref})
+    result = {
+        "lesson": lesson,
+        "frontier": frontier,
+        "focus": [aliases[k] for k in frontier["focus_concept_ids"] if k in aliases],
+        "active": snapshot["active"],
+        "profile": snapshot["profile"],
+        "recent": snapshot["recent"],
+        "core": core,
+        "state": state,
+        "sources": [list(source) for source in sources],
+    }
+    if query.vocabulary:
+        result["vocabulary"] = vocabulary
+    return result
 
 
 def compact_context(

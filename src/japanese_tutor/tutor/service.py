@@ -11,12 +11,14 @@ from japanese_tutor.schemas.turn import (
     AddHint,
     Attempt,
     Hint,
+    Lesson,
     Present,
     Query,
     Review,
     Submit,
     TurnRef,
 )
+from japanese_tutor.timing import feedback_flushed, phase
 from japanese_tutor.tutor.activities import (
     add_hint,
     assess_item,
@@ -25,7 +27,7 @@ from japanese_tutor.tutor.activities import (
     token,
     verify_sources,
 )
-from japanese_tutor.tutor.context import compact_context
+from japanese_tutor.tutor.context import compact_context, lesson_context
 from japanese_tutor.tutor.contracts import interaction_prompt
 
 
@@ -45,6 +47,9 @@ class TutorService:
     def start(self, query: Query) -> dict:
         return compact_context(self.learner, self.curriculum, query, start=True)
 
+    def lesson(self, query: Lesson) -> dict:
+        return lesson_context(self.learner, self.curriculum, query)
+
     def lookup(self, query: Query) -> dict:
         return compact_context(self.learner, self.curriculum, query, start=False)
 
@@ -57,6 +62,7 @@ class TutorService:
         verify_sources(active, self.curriculum)
         return {
             "turn": active.turn,
+            "defaults": active.defaults.model_dump(exclude_none=True),
             "items": [
                 {"prompt": interaction_prompt(a), "hints": [h.text for h in attempt.hints]}
                 for a, attempt in zip(active.activity_set.activities, active.attempts, strict=True)
@@ -67,7 +73,8 @@ class TutorService:
         def prepare(active, frontier):
             if active:
                 raise ValueError("An active turn exists. Resume, submit or close it first.")
-            return Change(present(request.items, self.curriculum, frontier))
+            phase("prepare_next")
+            return Change(present(request, self.curriculum, frontier))
 
         return self.learner.transition(request, prepare)
 
@@ -117,9 +124,17 @@ class TutorService:
 
         return self.learner.transition(request, prepare)
 
-    def _evaluate(self, active: ActiveTurn | None, frontier: dict, request: Submit) -> Change:
+    def _evaluate(
+        self,
+        active: ActiveTurn | None,
+        frontier: dict,
+        request: Submit,
+        on_feedback: Callable[[dict], None] | None = None,
+    ) -> Change:
+        phase("query")
         turn = _match(active, request, frontier)
         source = verify_sources(turn, self.curriculum)
+        phase("assessment")
         group = turn.activity_set
         if len(request.answers) != len(group.activities):
             raise ValueError("Supply one answer per item in order. Use null to skip an item.")
@@ -143,10 +158,20 @@ class TutorService:
                 attempts.append(following)
         if retries and request.next:
             raise ValueError("Use retries or a new set, not both")
+        evidence = EvidenceBatchSet(batches=batches) if batches else None
+        if on_feedback and evidence:
+            # Only the current assessment is ready. The next set and commit can still fail.
+            phase("feedback")
+            on_feedback({"feedback": [a.feedback if a else None for a in request.answers]})
+            feedback_flushed()
         pending = None
+        if retries or request.next:
+            phase("prepare_next")
         if retries:
             pending = ActiveTurn(
                 turn=token(),
+                defaults=turn.defaults,
+                aliases=turn.aliases,
                 frontier_id=turn.frontier_id,
                 activity_set=group.model_copy(update={"id": token(), "activities": retries}),
                 attempts=attempts,
@@ -155,8 +180,11 @@ class TutorService:
                 ),
             )
         elif request.next:
-            pending = present(request.next, self.curriculum, frontier, group.session_id)
-        return Change(pending, EvidenceBatchSet(batches=batches) if batches else None)
+            spec = request.next
+            if isinstance(spec, list):
+                spec = Present(items=spec)
+            pending = present(spec, self.curriculum, frontier, turn)
+        return Change(pending, evidence)
 
     def assess(self, request: Submit) -> dict:
         """Optional read-only validation. Normal submissions assess and commit in one call."""
@@ -172,10 +200,6 @@ class TutorService:
 
     def submit(self, request: Submit, *, on_feedback: Callable[[dict], None] | None = None) -> dict:
         def prepare(active, frontier):
-            change = self._evaluate(active, frontier, request)
-            if on_feedback and change.batches:
-                # Feedback may be streamed now. Only the return value confirms the commit.
-                on_feedback({"feedback": [a.feedback if a else None for a in request.answers]})
-            return change
+            return self._evaluate(active, frontier, request, on_feedback)
 
         return self.learner.transition(request, prepare)

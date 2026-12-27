@@ -71,21 +71,24 @@ class CurriculumRepository:
             if connection is not None:
                 connection.close()
 
-    def _object(self, connection, identifier):
-        row = connection.execute("SELECT * FROM objects WHERE id=?", (identifier,)).fetchone()
+    def _object(self, connection, identifier, *, joined_concept=None):
+        row = joined_concept
+        if row is None:
+            row = connection.execute("SELECT * FROM objects WHERE id=?", (identifier,)).fetchone()
         if row is None:
             raise ValueError(f"Unknown curriculum object: {identifier}")
         value = dict(row)
         value["supports"] = json.loads(value.pop("supports_json"))
         kind = value["kind"]
         if kind == "concept":
-            payload = dict(
-                connection.execute("SELECT * FROM concepts WHERE id=?", (identifier,)).fetchone()
-            )
-            for field in ("surface", "reading", "meaning"):
-                payload.pop(field)
-            payload["data"] = json.loads(payload.pop("data_json"))
-            value.update(payload)
+            if joined_concept is None:
+                value.update(
+                    connection.execute(
+                        "SELECT category,subtype,title,summary,data_json FROM concepts WHERE id=?",
+                        (identifier,),
+                    ).fetchone()
+                )
+            value["data"] = json.loads(value.pop("data_json"))
             model = Concept
         elif kind == "relation":
             value.update(
@@ -144,6 +147,19 @@ class CurriculumRepository:
                 raise ValueError("Requested ID is not a concept")
             return result
 
+    def lesson_concept_ids(self, lesson_ids: list[str]) -> list[str]:
+        """Read only identities for short-ID resolution, never the entire lesson payload."""
+        ids = _ids(lesson_ids)
+        marks = ",".join("?" for _ in ids)
+        with self._connect() as connection:
+            return [
+                row[0]
+                for row in connection.execute(
+                    f"SELECT id FROM concepts WHERE lesson_id IN ({marks})",
+                    ids,
+                )
+            ]
+
     def get_lesson_concepts(
         self,
         lesson_ids: list[str],
@@ -174,12 +190,13 @@ class CurriculumRepository:
             if missing:
                 raise ValueError(f"Unknown lesson: {missing[0]}")
             rows = connection.execute(
-                "SELECT c.id FROM concepts c JOIN objects o ON o.id=c.id WHERE "
+                "SELECT o.*,c.category,c.subtype,c.title,c.summary,c.data_json "
+                "FROM concepts c JOIN objects o ON o.id=c.id WHERE "
                 + where
                 + " ORDER BY o.lesson_id,o.rowid LIMIT ? OFFSET ?",
                 [*params, limit, offset],
             ).fetchall()
-            return [self._object(connection, row[0]) for row in rows]
+            return [self._object(connection, row["id"], joined_concept=row) for row in rows]
 
     def get_concept_sources(self, concept_ids: list[str]) -> list[dict]:
         # Supports carry short literal anchors; the original rich source is fetched separately.

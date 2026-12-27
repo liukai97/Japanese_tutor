@@ -162,18 +162,35 @@ def _inline(data: str) -> str:
 def tutor_command(
     operation: Annotated[
         str,
-        typer.Argument(help="start, lookup, present, resume, hint, review, assess, submit, close"),
+        typer.Argument(
+            help="lesson, start, lookup, present, resume, hint, review, assess, submit, close"
+        ),
     ],
-    data: Annotated[str, typer.Argument(help="Inline JSON or - for UTF-8 stdin.")] = "{}",
+    data: Annotated[
+        str, typer.Argument(help="Lesson number/ID, inline JSON or - for UTF-8 stdin.")
+    ] = "{}",
     feedback_first: Annotated[
         bool, typer.Option("--feedback-first", help="Stream feedback before the submit receipt.")
+    ] = False,
+    timing: Annotated[
+        bool, typer.Option("--timing", envvar="JT_TIMING", help="Emit phase timings on stderr.")
     ] = False,
     learner_db: Annotated[Path, typer.Option(dir_okay=False)] = DEFAULT_DATA_DIR / "learner.db",
     curriculum_db: Annotated[Path, typer.Option(dir_okay=False)] = DEFAULT_DATA_DIR
     / "curriculum.db",
 ) -> None:
     """Use compact teaching commands. See TUTOR.md for examples and the feedback sequence."""
-    from japanese_tutor.schemas.turn import AddHint, Present, Query, Review, Submit, TurnRef
+    from japanese_tutor.timing import measure
+
+    with measure(operation, timing):
+        _run_tutor(operation, data, feedback_first, learner_db, curriculum_db)
+
+
+def _run_tutor(
+    operation: str, data: str, feedback_first: bool, learner_db: Path, curriculum_db: Path
+) -> None:
+    from japanese_tutor.schemas.turn import AddHint, Lesson, Present, Query, Review, Submit, TurnRef
+    from japanese_tutor.timing import phase
     from japanese_tutor.tutor.service import TutorService
 
     def emit(event: dict) -> None:
@@ -194,11 +211,19 @@ def tutor_command(
             "submit": (Submit, service.submit),
             "close": (TurnRef, service.close),
         }
+        phase("parse")
         if operation == "resume" and data == "{}":
+            phase("query")
             result = service.resume()
+        elif operation == "lesson":
+            raw = _inline(data).strip()
+            query = Lesson.model_validate_json(raw) if raw.startswith("{") else Lesson(lesson=raw)
+            phase("query")
+            result = service.lesson(query)
         elif operation in operations:
             schema, handler = operations[operation]
             request = schema.model_validate_json(_inline(data))
+            phase("query" if operation in {"start", "lookup", "review", "assess"} else "dispatch")
             result = (
                 service.submit(request, on_feedback=emit) if feedback_first else handler(request)
             )
@@ -213,7 +238,36 @@ def tutor_command(
     except (ValueError, OSError) as error:
         typer.echo(f"Tutor command failed: {error}", err=True)
         raise typer.Exit(code=1) from error
+    phase("output")
     emit(result)
+
+
+@app.command("timing")
+def timing_report(
+    day: Annotated[
+        str | None, typer.Option("--date", help="Local session folder YYYY-MM-DD.")
+    ] = None,
+    trace: Annotated[
+        Path | None, typer.Option(exists=True, dir_okay=False, help="One local session JSONL.")
+    ] = None,
+    summary: Annotated[
+        bool, typer.Option("--summary", help="Only show comparable group medians.")
+    ] = False,
+) -> None:
+    """Analyze completed tutor turns in this project's local Codex sessions."""
+    from datetime import date
+
+    from japanese_tutor.tutor.trace import report
+
+    try:
+        if day and trace:
+            raise ValueError("Choose either --date or --trace")
+        selected = date.fromisoformat(day) if day else date.today()
+        result = report(PROJECT_ROOT, selected, trace, summary)
+    except ValueError as error:
+        typer.echo(f"Timing report failed: {error}", err=True)
+        raise typer.Exit(code=1) from error
+    typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
 
 
 @app.command("record-evidence")
